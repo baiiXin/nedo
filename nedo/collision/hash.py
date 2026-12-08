@@ -212,13 +212,15 @@ class GridQuery:
             self.graph.replay()
         return self.summary
 
-    def _pack_slot(self, slot: _QuerySlot, size: int):
+    def _pack_slot(self, slot: _QuerySlot, size: int, *, canonicalize: bool | None = None):
+        if canonicalize is None:
+            canonicalize = not slot.is_vt
         storage = slot.counts.new_empty((2, triton.next_power_of_2(max(size, 1))), dtype=torch.int32)
         sources, targets = storage[:, :size].unbind()
         if size:
             pack[(triton.cdiv(len(slot.counts), 4),)](
                 slot.kept, slot.targets, slot.offsets, sources, targets,
-                len(slot.counts), slot.capacity, 4, 32, not slot.is_vt, num_warps=4,
+                len(slot.counts), slot.capacity, 4, 32, canonicalize, num_warps=4,
             )
         return sources, targets
 
@@ -227,6 +229,90 @@ class GridQuery:
         vertex_ids, face_ids = self._pack_slot(self.vt, vt_total)
         edge_a, edge_b = self._pack_slot(self.ee, ee_total)
         return ContactPairs(vertex_ids, face_ids, edge_a, edge_b)
+
+
+class BipartiteQuery:
+    """Fixed-capacity spatial-hash query of source vertices/edges against separate collider primitives."""
+
+    def __init__(self, positions, src_count: int, src_edges: torch.Tensor,
+                 dst_faces: torch.Tensor, dst_edges: torch.Tensor,
+                 radius: float, epsilon: float, capacities=(64, 64)):
+        device = positions.device
+        vt_cap, ee_cap = capacities
+        self.src_count = src_count
+        self.src_edges = src_edges.int().contiguous()
+        self.dst_faces = dst_faces.int().contiguous()
+        self.dst_edges = dst_edges.int().contiguous()
+        self.radius = radius
+        self.epsilon = epsilon
+        self.capacities = (vt_cap, ee_cap)
+        self._empty_i32 = torch.empty(0, dtype=torch.int32, device=device)
+
+        n_ee = len(self.src_edges)
+        self.vt = _QuerySlot(
+            kind="vt",
+            primitives=self.dst_faces,
+            filters=self._empty_i32,
+            filter_offsets=None,
+            limit=None,
+            capacity=vt_cap,
+            targets=torch.empty((src_count, vt_cap), dtype=torch.int32, device=device),
+            counts=torch.empty(src_count, dtype=torch.int32, device=device),
+        )
+        self.ee = _QuerySlot(
+            kind="ee",
+            primitives=self.dst_edges,
+            filters=self._empty_i32,
+            filter_offsets=None,
+            limit=None,
+            capacity=ee_cap,
+            targets=torch.empty((n_ee, ee_cap), dtype=torch.int32, device=device),
+            counts=torch.empty(n_ee, dtype=torch.int32, device=device),
+        )
+        self.slots = (self.vt, self.ee)
+        self.summary = None
+
+    def _query_slot(self, positions: torch.Tensor, slot: _QuerySlot):
+        prim = slot.primitives
+        n = len(prim)
+        rows = len(slot.counts)
+        if not n or not rows:
+            slot.counts.zero_()
+            return
+        k = prim.shape[1]
+        keys, cell, offsets, order = _build_grid(positions, prim, self.radius, pair_margin=not slot.is_vt)
+        verts = prim.new_empty((k, n))
+        coords = positions.new_empty((k * 3, n))
+        pack_primitives[(triton.cdiv(n, 256),)](positions, prim, order, verts, coords, n, k, 256)
+        if slot.is_vt:
+            query_contacts[(rows,)](
+                positions, order, keys, offsets, verts, coords, self._empty_i32, self._empty_i32,
+                slot.targets, slot.counts, cell, self.radius, self.epsilon,
+                n, slot.capacity, 64, True, False, num_warps=1, enable_fp_fusion=False,
+            )
+        else:
+            query_cross_edges[(rows,)](
+                positions, self.src_edges, order, offsets, verts, coords, slot.targets, slot.counts,
+                cell, self.radius, self.epsilon, n, slot.capacity, 64, num_warps=1, enable_fp_fusion=False,
+            )
+
+    def calculate(self, positions: torch.Tensor):
+        summary = []
+        for slot in self.slots:
+            self._query_slot(positions, slot)
+            slot.kept = slot.counts
+            slot.offsets = torch.cat((slot.counts.new_zeros(1), slot.kept.cumsum(0)))
+            max_count = slot.counts.max() if slot.counts.numel() else slot.counts.new_zeros(())
+            summary.append(slot.offsets[-1])
+            summary.append(max_count)
+        self.summary = torch.stack(summary)
+        return self.summary
+
+    def pairs(self, summary):
+        vt_total, _, ee_total, _ = summary
+        lv, lf = GridQuery._pack_slot(self, self.vt, vt_total, canonicalize=False)
+        lea, leb = GridQuery._pack_slot(self, self.ee, ee_total, canonicalize=False)
+        return lv, lf, lea, leb
 
 
 def _next_capacity(slot: _QuerySlot, observed_max: int) -> int:

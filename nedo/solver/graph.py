@@ -17,7 +17,7 @@ import warp as wp
 from ..collision import GridQuery, pack
 from ..energy import StitchEnergy
 from ..state import BodyContact, ContactPairs, ContactPlanes, ContactSnapshot, State
-from ..warp_utils import from_torch, stream_from_torch
+from ..warp_utils import KernelLauncher, from_torch, stream_from_torch
 
 # Status buffer layout shared between Python and captured Warp kernels.
 ITER_INDEX = wp.constant(0)
@@ -138,6 +138,7 @@ class IterationGraph:
         self.cloth_stiffness = cloth_stiffness
         self.key = (body_stiffness, cloth_stiffness)
         self.network = solver.inference_network()
+        self._launcher = KernelLauncher()
         self.resident = None
         self.last_status = [0] * _STATUS_SIZE
 
@@ -187,8 +188,11 @@ class IterationGraph:
         device = state.positions.device
         raw = state.collision_snapshot.contacts
         vt_reserve, ee_reserve = solver.config.graph_pair_reserve or (0, 0)
-        vt_cap = max(2 * triton.next_power_of_2(max(len(raw.vertex_ids), 1)), vt_reserve)
-        ee_cap = max(2 * triton.next_power_of_2(max(len(raw.edge_a), 1)), ee_reserve)
+        det_model = solver.detector.model
+        vt_floor = min(max(len(det_model.faces), 1024), 8192)
+        ee_floor = min(max(len(det_model.edges), 1024), 16384)
+        vt_cap = max(2 * triton.next_power_of_2(max(len(raw.vertex_ids), vt_floor)), vt_reserve)
+        ee_cap = max(2 * triton.next_power_of_2(max(len(raw.edge_a), ee_floor)), ee_reserve)
         self.pairs = ContactPairs(
             torch.empty(vt_cap, dtype=torch.int32, device=device),
             torch.empty(vt_cap, dtype=torch.int32, device=device),
@@ -340,9 +344,12 @@ class IterationGraph:
         self.snapshot_source = snapshot
 
     def load_controls(self, control):
-        targets = [self.control.body_current, self.control.body_next]
-        sources = [control.body_current, control.body_next]
-        if control.pin_targets is not None:
+        targets = []
+        sources = []
+        if control.body_next.numel():
+            targets.extend((self.control.body_current, self.control.body_next))
+            sources.extend((control.body_current, control.body_next))
+        if control.pin_targets is not None and control.pin_targets.numel():
             targets.append(self.control.pin_targets)
             sources.append(control.pin_targets)
         if isinstance(self.energy, StitchEnergy) and self.energy.targets is not None:
@@ -351,7 +358,8 @@ class IterationGraph:
             if attachment_targets is None:
                 attachment_targets = self.solver.energy.targets
             sources.append(attachment_targets)
-        torch._foreach_copy_(targets, sources)
+        if targets:
+            torch._foreach_copy_(targets, sources)
 
     def load(self, state, control):
         targets = [
@@ -565,11 +573,12 @@ class IterationGraph:
     def run_resident_batch(self, controls, *, do_finish_last):
         stream = stream_from_torch(torch.cuda.current_stream(self.state.positions.device))
         last_idx = len(controls) - 1
+        iterations = self.solver.config.iterations
         for idx, control in enumerate(controls):
             self.load_controls(control)
             do_finish = int(do_finish_last) if idx == last_idx else 1
             with wp.ScopedStream(stream, sync_enter=False, sync_exit=False):
-                wp.launch(
+                self._launcher.launch(
                     _reset_step_status,
                     1,
                     inputs=[
@@ -577,12 +586,15 @@ class IterationGraph:
                         self.prepare_pending_wp,
                         self.finish_flag_wp,
                         self.condition_wp,
-                        self.solver.config.iterations,
+                        iterations,
                         do_finish,
                         int(idx == 0),
                     ],
                 )
             self.graph.replay()
+        if self.no_cloth_contact and do_finish_last:
+            self.last_status = [iterations, 0, iterations, 0, 0, 0, 0]
+            return False
         self.last_status = self.status.tolist()
         self._sync_detector_buffers()
         return bool(self.last_status[_OVERFLOW] or self.last_status[_REFRESH])

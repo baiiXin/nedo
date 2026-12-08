@@ -34,6 +34,7 @@ def friction_work(relative: wp.vec3, normal: wp.vec3, load: float, epsilon: floa
 @wp.func
 def _cross_contact_pair(
     pair: int,
+    vt_count: int,
     current: wp.array[wp.vec3],
     previous: wp.array[wp.vec3],
     faces: wp.array2d[wp.int32],
@@ -52,7 +53,7 @@ def _cross_contact_pair(
     ids = wp.vec4i(0)
     weights = wp.vec4(0.0)
     separation = zero3
-    if pair < vertices.shape[0]:
+    if pair < vt_count:
         face = int(face_ids[pair])
         ids = wp.vec4i(int(vertices[pair]), faces[face, 0], faces[face, 1], faces[face, 2])
         p = current[ids[0]]
@@ -68,7 +69,7 @@ def _cross_contact_pair(
         separation = p - closest
         weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
     else:
-        row = pair - vertices.shape[0]
+        row = pair - vt_count
         first = int(first_edges[row])
         second = int(second_edges[row])
         ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
@@ -101,7 +102,7 @@ def _cross_contact_pair(
     return True, ids, weights, value + work, slip_gradient - load * normal
 
 
-@wp.kernel(module="unique", module_options={"enable_backward": False})
+@wp.kernel(grid_stride=False, module="unique", module_options={"enable_backward": False})
 def _cross_contact_gradient(
     current: wp.array[wp.vec3],
     previous: wp.array[wp.vec3],
@@ -117,15 +118,24 @@ def _cross_contact_gradient(
     friction: float,
     smoothing: float,
     edge_epsilon: float,
+    pair_counts: wp.array[int],
+    stride: int,
     output: wp.array[wp.vec3],
 ):
-    active, ids, weights, _, force = _cross_contact_pair(
-        wp.tid(), current, previous, faces, edges, vertices, face_ids,
-        first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon)
-    if active:
-        for corner in range(4):
-            if ids[corner] < cloth_vertices:
-                wp.atomic_add(output, ids[corner], weights[corner] * force)
+    vt_count = vertices.shape[0]
+    ee_count = first_edges.shape[0]
+    if pair_counts.shape[0] > 0:
+        vt_count = int(pair_counts[0])
+        ee_count = int(pair_counts[1])
+    total = vt_count + ee_count
+    for pair in range(wp.tid(), total, stride):
+        active, ids, weights, _, force = _cross_contact_pair(
+            pair, vt_count, current, previous, faces, edges, vertices, face_ids,
+            first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon)
+        if active:
+            for corner in range(4):
+                if ids[corner] < cloth_vertices:
+                    wp.atomic_add(output, ids[corner], weights[corner] * force)
 
 
 @wp.kernel(module="unique", module_options={"enable_backward": False})
@@ -148,7 +158,7 @@ def _cross_contact_value(
 ):
     pair = wp.tid()
     active, _ids, _weights, total, _force = _cross_contact_pair(
-        pair, current, previous, faces, edges, vertices, face_ids,
+        pair, vertices.shape[0], current, previous, faces, edges, vertices, face_ids,
         first_edges, second_edges, radius, stiffness, friction, smoothing, edge_epsilon)
     if active:
         output[pair] = total
@@ -156,9 +166,11 @@ def _cross_contact_value(
 
 @torch.no_grad()
 def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
-                  previous=None, radius=None, friction=0.0, current=None, out=None):
+                  previous=None, radius=None, friction=0.0, current=None, out=None,
+                  pairs=None, pair_counts=None):
     model = joint.model
-    pairs = joint.cross_pairs
+    if pairs is None:
+        pairs = joint.cross_pairs
     count = len(pairs.vertex_ids) + len(pairs.edge_a)
     if not count:
         if gradient:
@@ -170,16 +182,8 @@ def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
         previous = current
     if radius is None:
         radius = model.config.body_contact_radius
-    if gradient:
-        output = torch.zeros_like(cloth) if out is None else out
-        kernel = _cross_contact_gradient
-        output_arg = (output, wp.vec3)
-    else:
-        output = cloth.new_zeros(count)
-        kernel = _cross_contact_value
-        output_arg = (output, wp.float32)
 
-    inputs = [
+    common_inputs = [
         (current, wp.vec3),
         (previous, wp.vec3),
         joint.faces_wp,
@@ -194,8 +198,17 @@ def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
         friction,
         model.config.friction_eps * model.config.dt,
         joint.solver_config.edge_eps,
-        output_arg,
     ]
     with wp.ScopedStream(warp_stream(cloth.device), sync_enter=False, sync_exit=False):
-        joint.pressure_launcher.launch(kernel, count, inputs)
-    return output if gradient else output.sum()
+        if gradient:
+            output = torch.zeros_like(cloth) if out is None else out
+            counts_arg = joint.dat._empty_counts_wp if pair_counts is None else pair_counts
+            max_threads = joint.dat.launcher.max_blocks * 256
+            stride = min(count, max_threads) if max_threads else count
+            joint.pressure_launcher.launch(
+                _cross_contact_gradient, stride, [*common_inputs, counts_arg, stride, (output, wp.vec3)],
+            )
+            return output
+        output = cloth.new_zeros(count)
+        joint.pressure_launcher.launch(_cross_contact_value, count, [*common_inputs, (output, wp.float32)])
+    return output.sum()
