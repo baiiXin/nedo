@@ -69,11 +69,28 @@ def _twist_scene(plan: dict, directory, dt: float, device) -> Scene:
     rest = cloth.rest
     mask = torch.isclose(rest[:, 1], rest[:, 1].min()) | torch.isclose(rest[:, 1], rest[:, 1].max())
     initial = rest[mask].clone()
+    signs = initial[:, 1].sign()
     twist_steps = round(2 * math.pi * scene["turns_per_side"] / scene["angular_velocity"] / dt) + 1
+    max_elapsed = (twist_steps - 1) * dt
+
+    frames = torch.arange(1, twist_steps + 1, device=device, dtype=torch.float64)
+    elapsed_vec = (frames * dt - dt).clamp(0.0, max_elapsed).to(initial.dtype)
+    angles = (signs[None, :] * elapsed_vec[:, None]) * scene["angular_velocity"]
+    cos, sin = angles.cos(), angles.sin()
+    pin_frames = initial.expand(twist_steps, -1, -1).clone()
+    pin_frames[..., 0] = initial[:, 0] * cos + initial[:, 2] * sin
+    pin_frames[..., 2] = -initial[:, 0] * sin + initial[:, 2] * cos
 
     def pins_at(t: float) -> torch.Tensor:
-        elapsed = min(max(0.0, t - dt), (twist_steps - 1) * dt)
-        angle = initial[:, 1].sign() * elapsed * scene["angular_velocity"]
+        if t <= dt:
+            return pin_frames[0]
+        if t >= twist_steps * dt:
+            return pin_frames[-1]
+        step = round(t / dt)
+        if abs(t - step * dt) <= 1e-9 * max(1.0, t):
+            return pin_frames[step - 1]
+        elapsed = min(max(0.0, t - dt), max_elapsed)
+        angle = signs * (elapsed * scene["angular_velocity"])
         target = initial.clone()
         target[:, 0] = initial[:, 0] * angle.cos() + initial[:, 2] * angle.sin()
         target[:, 2] = -initial[:, 0] * angle.sin() + initial[:, 2] * angle.cos()

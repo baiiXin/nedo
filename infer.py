@@ -124,31 +124,30 @@ class RolloutRecorder:
     """Record rollout frames into pinned host memory asynchronously without GPU-CPU stalls."""
 
     def __init__(self, max_frames, cloth_shape, body_shape, inv_perm=None, skin=None):
-        self.inv_perm = inv_perm
-        self.skin = skin
-        save_shape = (len(skin[0]), 3) if skin is not None else cloth_shape
-        self.positions = torch.empty((max_frames, *save_shape), dtype=torch.float32, pin_memory=True)
+        self.inv_perm = None if inv_perm is None else inv_perm.cpu()
+        self.skin = None if skin is None else (skin[0].cpu(), skin[1].cpu())
+        self.positions = torch.empty((max_frames, *cloth_shape), dtype=torch.float32, pin_memory=True)
         self.bodies = torch.empty((max_frames, *body_shape), dtype=torch.float32, pin_memory=True)
         self.saved_steps: list[int] = []
 
     def record(self, frame: int, cloth: torch.Tensor, body: torch.Tensor):
         idx = len(self.saved_steps)
-        if self.skin is not None:
-            skin_tets, skin_weights = self.skin
-            ordered = (cloth[skin_tets] * skin_weights[..., None]).sum(1)
-        elif self.inv_perm is not None:
-            ordered = cloth[self.inv_perm]
-        else:
-            ordered = cloth
-        self.positions[idx].copy_(ordered, non_blocking=True)
-        self.bodies[idx].copy_(body, non_blocking=True)
+        self.positions[idx].copy_(cloth, non_blocking=True)
+        if body.numel():
+            self.bodies[idx].copy_(body, non_blocking=True)
         self.saved_steps.append(frame)
 
     def save(self, out: Path, *, faces, body_faces, components, face_components=None, dt, save_stride, result):
         torch.cuda.synchronize()
         count = len(self.saved_steps)
+        saved_cloth = self.positions[:count]
+        if self.skin is not None:
+            skin_tets, skin_weights = self.skin
+            saved_cloth = (saved_cloth[:, skin_tets] * skin_weights[None, ..., None]).sum(2)
+        elif self.inv_perm is not None:
+            saved_cloth = saved_cloth[:, self.inv_perm]
         payload = {
-            "positions": self.positions[:count].numpy(),
+            "positions": saved_cloth.numpy(),
             "body_positions": self.bodies[:count].numpy(),
             "faces": faces.cpu().numpy(),
             "body_faces": body_faces.cpu().numpy(),
@@ -248,7 +247,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
     recorder.record(state.frame, state.positions, previous_body)
 
     failure = None
-    can_batch = joint_body is None and solver.config.cuda_graph
+    can_batch = solver.config.cuda_graph
     strides = (save_stride, check_stride) if can_batch else (1,)
     try:
         while state.frame < steps:
@@ -268,7 +267,7 @@ def run_rollout(config_path: Path, checkpoint_path: Path, output_dir: Path):
                 if joint_body is None:
                     terms = solver.step_many(state, controls, compute_last_energy=measure_step)
                 else:
-                    terms = joint_body.step(state, controls[0], compute_energy=measure_step)
+                    terms = joint_body.step_many(state, controls, compute_last_energy=measure_step)
                     body = joint_body.positions
 
             if step % save_stride == 0 or step == steps:
