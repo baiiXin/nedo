@@ -189,8 +189,22 @@ nedo/
 
 The Divide and Truncate (DAT) implementation in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton).
 
-The inference examples use assets from [Gaia](https://github.com/AnkaChan/Gaia), [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023), [Codim-IPC](https://github.com/ipc-sim/Codim-IPC), [Newton](https://github.com/newton-physics/newton), and [ContourCraft](https://github.com/dolorousrtur/ContourCraft). The pretrained checkpoint was trained on data from [HOOD](https://github.com/dolorousrtur/hood), [ContourCraft](https://github.com/dolorousrtur/ContourCraft), and [VTO-Dataset](https://github.com/isantesteban/vto-dataset).
+### Data
+
+The Apache License 2.0 of this repository covers the data marked as Apache-2.0 below. All other data is not covered by this license; please refer to the original sources for their terms.
+
+**Training data.** Training uses 56 CMU MoCap sequences from [AMASS](https://amass.is.tue.mpg.de), and 15 single-layer garment templates (7 from [HOOD](https://github.com/dolorousrtur/hood), 8 from [ContourCraft](https://github.com/dolorousrtur/ContourCraft)). Training data are not distributed here; the checkpoints are for non-commercial research.
+
+**Inference examples (`nedo-examples.zip`).**
+
+- Apache-2.0:
+  - `sphere`, `twist`, `beam-mass-ratio`, `beam-stiffness-ratio`: created by the NeDO authors.
+  - `franka`: from [Newton](https://github.com/newton-physics/newton) and [newton-assets](https://github.com/newton-physics/newton-assets).
+  - `squishy-ball`, `teapot-random`, `teapot-flat`: from [Gaia](https://github.com/AnkaChan/Gaia).
+- Other sources:
+  - `rumba`, `kick`: from [Codim-IPC](https://github.com/ipc-sim/Codim-IPC); the body motions originate from [Mixamo](https://www.mixamo.com/).
+  - `two-layers`, `basketball`, `breakdancing`, `jump`, `ballet`: garments from [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023) and [HOOD](https://github.com/dolorousrtur/hood); body motions from D-LAYERS, HOOD, and [ContourCraft](https://github.com/dolorousrtur/ContourCraft) (originally [CMU MoCap](http://mocap.cs.cmu.edu/) sequences in [AMASS](https://amass.is.tue.mpg.de)); body meshes are [SMPL-Body](https://smpl.is.tue.mpg.de) meshes ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), converted by the NeDO authors).
 
 ## License
 
-This repository is licensed under [Apache License 2.0](LICENSE).
+The source code of this repository is licensed under [Apache License 2.0](LICENSE). Data and the pretrained checkpoints are subject to the terms described in [Acknowledgements](#acknowledgements).
